@@ -1,9 +1,9 @@
 import React, { useState, useEffect } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
+import styled from 'styled-components';
 import { useSocket } from '../contexts/SocketContext';
 import { useAuth } from '../contexts/AuthContext';
-import styled from 'styled-components';
-import GameBoard from './GameBoard';
+import { getGameComponent } from './games';
 import ChatBox from './ChatBox';
 
 const GameRoomContainer = styled.div`
@@ -139,10 +139,25 @@ const GameOverContent = styled.div`
   }
 `;
 
+const GameStatus = styled.div`
+  margin-top: 20px;
+  font-size: 18px;
+  font-weight: bold;
+`;
+
+const Button = styled.button`
+  background-color: var(--primary-color);
+  color: white;
+  border: none;
+  padding: 10px 20px;
+  font-size: 16px;
+  cursor: pointer;
+`;
+
 function GameRoom() {
   const { roomId } = useParams();
   const navigate = useNavigate();
-  const { socket, connected, emitWithAck } = useSocket();
+  const { socket, emitWithAck } = useSocket();
   const { user } = useAuth();
   
   const [room, setRoom] = useState(null);
@@ -151,7 +166,6 @@ function GameRoom() {
   const [messages, setMessages] = useState([]);
   const [gameOver, setGameOver] = useState(false);
   const [winner, setWinner] = useState(null);
-  const [winningLine, setWinningLine] = useState(null);
   
   // Check authentication
   useEffect(() => {
@@ -166,7 +180,7 @@ function GameRoom() {
     let joinAttempted = false;
     
     const joinGameRoom = async () => {
-      if (!socket || !connected || !roomId || joinAttempted) return;
+      if (!socket || !roomId || joinAttempted) return;
       
       joinAttempted = true;
       
@@ -200,16 +214,28 @@ function GameRoom() {
         socket.emit('leaveRoom', { roomId });
       }
     };
-  }, [socket, connected, roomId, emitWithAck]);
+  }, [socket, roomId, emitWithAck]);
   
   // Set up socket event listeners
   useEffect(() => {
     if (!socket) return;
     
     // Player joined event
-    socket.on('playerJoined', ({ room: updatedRoom }) => {
-      console.log('Player joined event:', updatedRoom);
-      setRoom(updatedRoom);
+    socket.on('playerJoined', (data) => {
+      console.log('Player joined event:', data);
+      // If we receive the complete room object, use it
+      if (data.room) {
+        setRoom(data.room);
+      } else {
+        // Fallback to manually adding the player
+        setRoom(prevRoom => {
+          if (!prevRoom) return prevRoom;
+          return {
+            ...prevRoom,
+            players: [...prevRoom.players, { userId: data.userId, username: data.username }]
+          };
+        });
+      }
     });
     
     // Player left event
@@ -224,7 +250,6 @@ function GameRoom() {
       setGame(gameState);
       setGameOver(false);
       setWinner(null);
-      setWinningLine(null);
     });
     
     // Game update event
@@ -234,17 +259,24 @@ function GameRoom() {
     });
     
     // Game over event
-    socket.on('gameOver', ({ winner, winningLine }) => {
-      console.log('Game over event:', { winner, winningLine });
+    socket.on('gameOver', ({ winner }) => {
+      console.log('Game over event:', { winner });
       setGameOver(true);
       setWinner(winner);
-      setWinningLine(winningLine);
     });
     
     // Game interrupted event
     socket.on('gameInterrupted', () => {
       console.log('Game interrupted event');
       setGame(prev => prev ? { ...prev, status: 'interrupted' } : null);
+    });
+    
+    // Game restarted event
+    socket.on('gameRestarted', () => {
+      console.log('Game restarted event');
+      setGameOver(false);
+      setWinner(null);
+      setGame(null);
     });
     
     // Game error event
@@ -265,6 +297,8 @@ function GameRoom() {
       socket.off('gameUpdate');
       socket.off('gameOver');
       socket.off('gameInterrupted');
+      socket.off('gameRestarted');
+      socket.off('gameError');
       socket.off('newMessage');
     };
   }, [socket]);
@@ -303,17 +337,11 @@ function GameRoom() {
   
   const handleRestartGame = async () => {
     try {
+      // Use emitWithAck to provide a proper callback
       await emitWithAck('restartGame', { roomId });
     } catch (err) {
       setError(err.message);
     }
-  };
-  
-  // Determine current player's symbol
-  const getPlayerSymbol = () => {
-    if (!game) return null;
-    const player = game.players.find(p => p.userId === user?.userId);
-    return player ? player.symbol : null;
   };
   
   // Determine if it's current player's turn
@@ -331,6 +359,55 @@ function GameRoom() {
   const getOpponent = () => {
     if (!game) return null;
     return game.players.find(p => p.userId !== user?.userId);
+  };
+  
+  // Render game board or waiting message
+  const renderGameBoard = () => {
+    if (!room) {
+      return <p>Loading room...</p>;
+    }
+
+    // Get the appropriate game component based on game type
+    const gameType = room.gameType || 'tic-tac-toe';
+    const GameComponent = getGameComponent(gameType);
+
+    if (!GameComponent) {
+      return <p>Unknown game type: {gameType}</p>;
+    }
+
+    if (game && game.status === 'playing') {
+      return (
+        <GameComponent
+          game={game}
+          onMove={handleMove}
+          currentPlayer={user?.userId}
+        />
+      );
+    }
+
+    if (game && game.status === 'finished') {
+      return (
+        <div>
+          <GameComponent
+            game={game}
+            currentPlayer={user?.userId}
+          />
+          <GameStatus>
+            {game.winner === 'draw' ? 'Game ended in a draw!' : 
+             game.winner === user?.userId ? 'You won!' : 'You lost!'}
+          </GameStatus>
+          {room.creatorId === user?.userId && (
+            <Button onClick={handleRestartGame}>Play Again</Button>
+          )}
+        </div>
+      );
+    }
+
+    return (
+      <WaitingMessage>
+        Waiting for another player to join...
+      </WaitingMessage>
+    );
   };
   
   if (error) {
@@ -404,18 +481,7 @@ function GameRoom() {
         </GameInfo>
         
         <GameBoardContainer>
-          {game ? (
-            <GameBoard 
-              board={game.board}
-              winningLine={winningLine}
-              onCellClick={handleMove}
-              disabled={!isPlayerTurn() || game.status !== 'playing'}
-            />
-          ) : (
-            <div className="loading">
-              <div className="loading-spinner"></div>
-            </div>
-          )}
+          {renderGameBoard()}
         </GameBoardContainer>
       </GameSection>
       

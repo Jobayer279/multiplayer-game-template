@@ -139,6 +139,8 @@ function Lobby() {
   const [rooms, setRooms] = useState([]);
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [newRoomName, setNewRoomName] = useState('');
+  const [selectedGameType, setSelectedGameType] = useState('tic-tac-toe');
+  const [availableGameTypes, setAvailableGameTypes] = useState([]);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(true);
   
@@ -153,13 +155,21 @@ function Lobby() {
     }
   }, [user, navigate]);
   
-  // Get rooms list
+  // Get rooms list and available game types
   useEffect(() => {
     if (socket && connected) {
       // Initial rooms list
       socket.emit('getRooms', (roomsList) => {
         setRooms(roomsList);
         setLoading(false);
+      });
+      
+      // Get available game types
+      socket.emit('getGameTypes', (gameTypes) => {
+        setAvailableGameTypes(gameTypes);
+        if (gameTypes.length > 0) {
+          setSelectedGameType(gameTypes[0].id);
+        }
       });
       
       // Listen for rooms list updates
@@ -183,7 +193,10 @@ function Lobby() {
     }
     
     try {
-      const response = await emitWithAck('createRoom', { roomName: newRoomName });
+      const response = await emitWithAck('createRoom', { 
+        roomName: newRoomName,
+        gameType: selectedGameType
+      });
       console.log('Room created:', response);
       setShowCreateModal(false);
       setNewRoomName('');
@@ -244,6 +257,7 @@ function Lobby() {
               </RoomHeader>
               <RoomBody>
                 <p>Created by: {room.createdBy}</p>
+                <p>Game Type: {room.gameType || 'Tic-tac-toe'}</p>
                 <p>Players: {room.players.length}/{room.maxPlayers}</p>
                 <p>Created: {new Date(room.createdAt).toLocaleString()}</p>
               </RoomBody>
@@ -294,6 +308,26 @@ function Lobby() {
                   placeholder="Enter room name"
                   required
                 />
+              </div>
+              
+              <div className="form-group" style={{ marginTop: '15px' }}>
+                <label htmlFor="gameType">Game Type:</label>
+                <select
+                  id="gameType"
+                  className="form-control"
+                  value={selectedGameType}
+                  onChange={(e) => setSelectedGameType(e.target.value)}
+                >
+                  {availableGameTypes.length > 0 ? (
+                    availableGameTypes.map(gameType => (
+                      <option key={gameType.id} value={gameType.id}>
+                        {gameType.name}
+                      </option>
+                    ))
+                  ) : (
+                    <option value="tic-tac-toe">Tic-tac-toe</option>
+                  )}
+                </select>
               </div>
               
               <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px', marginTop: '20px' }}>

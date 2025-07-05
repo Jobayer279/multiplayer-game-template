@@ -1,9 +1,10 @@
 const { v4: uuidv4 } = require('uuid');
+const gameHandlers = require('./gameHandlers');
+const gameRegistry = require('../game/GameRegistry');
 
-// In-memory storage for active games and rooms
+// In-memory storage
 const rooms = new Map();
-const activeGames = new Map();
-const userSessions = new Map();
+const sessions = new Map();
 
 /**
  * Setup Socket.IO event handlers
@@ -15,7 +16,7 @@ function setupSocketHandlers(io) {
     const sessionId = socket.handshake.auth.sessionId;
     if (sessionId) {
       // Reconnection logic
-      const existingSession = userSessions.get(sessionId);
+      const existingSession = sessions.get(sessionId);
       if (existingSession) {
         socket.sessionId = sessionId;
         socket.userId = existingSession.userId;
@@ -50,7 +51,7 @@ function setupSocketHandlers(io) {
       socket.username = username.trim();
       
       // Save session
-      userSessions.set(socket.sessionId, {
+      sessions.set(socket.sessionId, {
         userId: socket.userId,
         username: socket.username
       });
@@ -71,35 +72,43 @@ function setupSocketHandlers(io) {
     });  
 
     // Handle room creation
-    socket.on('createRoom', ({ roomName }, callback) => {
-      if (!socket.username) {
-        return callback({ error: 'You must register first' });
+    socket.on('createRoom', ({ roomName, maxPlayers = 2, gameType = 'tic-tac-toe' }, callback) => {
+      if (!socket.userId) {
+        return callback({ error: 'User not registered' });
       }
-      
-      if (!roomName || roomName.trim() === '') {
-        return callback({ error: 'Room name is required' });
+
+      // Validate game type
+      try {
+        const gameConfig = gameRegistry.getGameConfig(gameType);
+        if (!gameConfig) {
+          return callback({ error: 'Invalid game type' });
+        }
+        
+        // Use game config to validate maxPlayers
+        if (maxPlayers < gameConfig.minPlayers || maxPlayers > gameConfig.maxPlayers) {
+          maxPlayers = gameConfig.maxPlayers;
+        }
+      } catch (error) {
+        console.error('Error validating game type:', error);
+        return callback({ error: 'Invalid game type' });
       }
-      
+
       const roomId = uuidv4();
-      const newRoom = {
+      const room = {
         id: roomId,
-        name: roomName.trim(),
-        createdBy: socket.username,
+        name: roomName,
         creatorId: socket.userId,
-        players: [],
-        maxPlayers: 2,
-        status: 'waiting', // waiting, playing, finished
+        players: [{ userId: socket.userId, username: socket.username }],
+        maxPlayers,
+        gameType,
+        status: 'waiting',
         createdAt: new Date().toISOString()
       };
-      
-      rooms.set(roomId, newRoom);
-      
-      callback({ success: true, roomId });
 
-      console.log('Room created:', newRoom);
-      console.log('Rooms list:', Array.from(rooms.values()));
-      
-      // Broadcast updated rooms list
+      rooms.set(roomId, room);
+      socket.join(roomId);
+
+      callback({ success: true, roomId });
       io.emit('roomsList', Array.from(rooms.values()));
     });
 
@@ -107,132 +116,85 @@ function setupSocketHandlers(io) {
     socket.on('getRooms', (callback) => {
       callback(Array.from(rooms.values()));
     });
+  
+    // Handle getting available game types
+    socket.on('getGameTypes', (callback) => {
+      const gameTypes = gameRegistry.getAvailableGameTypes();
+      callback(gameTypes);
+    });
 
     // Handle joining a room
     socket.on('joinRoom', ({ roomId }, callback) => {
-      if (!socket.username) {
-        return callback({ error: 'You must register first' });
+      if (!socket.userId) {
+        return callback({ error: 'User not registered' });
       }
-      
-      console.log('Joining room:', roomId);
+
       const room = rooms.get(roomId);
-      console.log('Room found:', room);
-      
       if (!room) {
         return callback({ error: 'Room not found' });
       }
-      
+
       // Check if player is already in the room
-      const playerIndex = room.players.findIndex(player => player.userId === socket.userId);
-      const playerExists = playerIndex !== -1;
-      
-      // If player is already in the room, just update their socket ID and return success
-      if (playerExists) {
-        // Update socket ID in case it changed (reconnection)
-        room.players[playerIndex].socketId = socket.id;
+      const playerIndex = room.players.findIndex(p => p.userId === socket.userId);
+      if (playerIndex >= 0) {
+        // Player is rejoining, update their socket ID
         socket.join(roomId);
         
-        // Get the current game if it exists
-        const game = activeGames.get(roomId);
-        
-        // Make sure player has the correct game state
+        // If game is active, send current game state
+        const game = gameHandlers.getActiveGame(roomId);
         if (game) {
-          console.log(`Player ${socket.username} reconnected to game:`, {
-            roomId,
-            currentTurn: game.currentTurn,
-            playerIds: game.players.map(p => p.userId)
-          });
+          callback({ success: true, room, game });
+        } else {
+          callback({ success: true, room });
         }
-        
-        callback({ 
-          success: true, 
-          room,
-          game: game || null
-        });
         
         return;
       }
-      
-      // For new players, check room status and capacity
+
+      // Check if room is full
       if (room.players.length >= room.maxPlayers) {
         return callback({ error: 'Room is full' });
       }
-      
-      if (room.status !== 'waiting') {
-        return callback({ error: 'Game already started' });
-      }
-      
-      // Add new player to the room
-      const player = {
-        userId: socket.userId,
-        username: socket.username,
-        socketId: socket.id
-      };
-      
-      room.players.push(player);
+
+      // Add player to room
+      room.players.push({ userId: socket.userId, username: socket.username });
       socket.join(roomId);
-      
-      callback({ success: true, room });
-      
-      // Notify room members
-      io.to(roomId).emit('playerJoined', {
-        userId: socket.userId,
+
+      // Notify room about new player
+      io.to(roomId).emit('playerJoined', { 
+        userId: socket.userId, 
         username: socket.username,
-        room
+        room: room // Send the complete room object
       });
-      
-      // Start game if room is full
-      if (room.players.length === room.maxPlayers) {
-        // Small delay to ensure both clients have processed the playerJoined event
-        setTimeout(() => {
-          startGame(io, roomId);
-        }, 500);
-      }
-      
+
       // Update rooms list for everyone
       io.emit('roomsList', Array.from(rooms.values()));
+
+      callback({ success: true, room });
+
+      // Start game if room is full
+      if (room.players.length === room.maxPlayers) {
+        // Add small delay to ensure all clients process playerJoined event first
+        setTimeout(() => {
+          gameHandlers.startGame(io, roomId, rooms);
+        }, 500);
+      }
     });
 
     // Handle leaving a room
     socket.on('leaveRoom', ({ roomId }, callback) => {
-      leaveRoom(io, socket, roomId);
+      leaveRoom(socket, roomId);
       if (callback) callback({ success: true });
     });
 
     // Handle game moves
     socket.on('gameMove', ({ roomId, move }) => {
-      const game = activeGames.get(roomId);
+      // Process the move using the game handler
+      const result = gameHandlers.processGameMove(io, roomId, move, socket.userId, rooms);
       
-      if (!game) return;
-      
-      // Validate if it's the player's turn
-      if (game.currentTurn !== socket.userId) {
-        return socket.emit('gameError', { message: 'Not your turn' });
-      }
-      
-      // Process the move
-      const result = processGameMove(game, move, socket.userId);
-      
-      if (result.error) {
-        return socket.emit('gameError', { message: result.error });
-      }
-      
-      // Broadcast updated game state
-      io.to(roomId).emit('gameUpdate', game);
-      
-      // Check for game over
-      if (game.status === 'finished') {
-        io.to(roomId).emit('gameOver', {
-          winner: game.winner,
-          winningLine: game.winningLine
-        });
-        
-        // Update room status
-        const room = rooms.get(roomId);
-        if (room) {
-          room.status = 'finished';
-          io.emit('roomsList', Array.from(rooms.values()));
-        }
+      // Handle errors
+      if (result && result.error) {
+        socket.emit('gameError', { message: result.error });
       }
     });
 
@@ -256,33 +218,15 @@ function setupSocketHandlers(io) {
 
     // Handle game restart request
     socket.on('restartGame', ({ roomId }, callback) => {
-      const room = rooms.get(roomId);
+      const result = gameHandlers.restartGame(io, roomId, socket.userId, rooms);
       
-      if (!room) {
-        return callback({ error: 'Room not found' });
-      }
-      
-      if (room.creatorId !== socket.userId) {
-        return callback({ error: 'Only the room creator can restart the game' });
-      }
-      
-      if (room.status !== 'finished') {
-        return callback({ error: 'Game is not finished yet' });
-      }
-      
-      // Reset room and start new game
-      room.status = 'waiting';
-      
-      // Start new game if room is full
-      if (room.players.length === room.maxPlayers) {
-        startGame(io, roomId);
+      // Only call the callback if it's a function
+      if (typeof callback === 'function') {
+        if (result.error) {
+          return callback({ error: result.error });
+        }
         callback({ success: true });
-      } else {
-        callback({ success: true, waitingForPlayers: true });
       }
-      
-      // Update rooms list
-      io.emit('roomsList', Array.from(rooms.values()));
     });
 
     // Handle disconnection
@@ -291,14 +235,14 @@ function setupSocketHandlers(io) {
       
       // Update user session
       if (socket.sessionId) {
-        const session = userSessions.get(socket.sessionId);
+        const session = sessions.get(socket.sessionId);
         if (session) {
           session.connected = false;
           // Keep session data for reconnection
           setTimeout(() => {
             // Clean up session if no reconnection after 1 hour
             if (!session.connected) {
-              userSessions.delete(socket.sessionId);
+              sessions.delete(socket.sessionId);
             }
           }, 60 * 60 * 1000);
         }
@@ -306,8 +250,8 @@ function setupSocketHandlers(io) {
       
       // Handle leaving all rooms
       for (const [roomId, room] of rooms.entries()) {
-        if (room.players.some(player => player.socketId === socket.id)) {
-          leaveRoom(io, socket, roomId);
+        if (room.players.some(player => player.userId === socket.userId)) {
+          leaveRoom(socket, roomId);
         }
       }
     });
@@ -315,165 +259,44 @@ function setupSocketHandlers(io) {
 }
 
 /**
- * Start a new game in a room
- * @param {Server} io - Socket.IO server instance
- * @param {string} roomId - Room ID
- */
-function startGame(io, roomId) {
-  const room = rooms.get(roomId);
-  
-  if (!room || room.players.length < 2) return;
-  
-  room.status = 'playing';
-  
-  // Make sure players array is properly formed with exactly 2 players
-  const validPlayers = room.players.slice(0, 2);
-  if (validPlayers.length !== 2) {
-    console.error('Cannot start game: need exactly 2 players');
-    return;
-  }
-  
-  // Initialize tic-tac-toe game state
-  const game = {
-    roomId,
-    board: Array(9).fill(null),
-    players: validPlayers.map((player, index) => ({
-      ...player,
-      symbol: index === 0 ? 'X' : 'O'
-    })),
-    currentTurn: validPlayers[0].userId, // First player starts
-    status: 'playing',
-    winner: null,
-    winningLine: null,
-    startedAt: new Date().toISOString()
-  };
-  
-  console.log('Starting game:', {
-    roomId,
-    players: game.players.map(p => ({ userId: p.userId, username: p.username, symbol: p.symbol })),
-    currentTurn: game.currentTurn
-  });
-  
-  activeGames.set(roomId, game);
-  
-  // Notify players that game has started
-  io.to(roomId).emit('gameStarted', game);
-}
-
-/**
- * Process a game move
- * @param {Object} game - Game state
- * @param {Object} move - Move details
- * @param {string} userId - User ID making the move
- * @returns {Object} Result of the move
- */
-function processGameMove(game, move, userId) {
-  if (game.status !== 'playing') {
-    return { error: 'Game is not active' };
-  }
-  
-  const { position } = move;
-  
-  if (position < 0 || position > 8 || game.board[position] !== null) {
-    return { error: 'Invalid move' };
-  }
-  
-  // Find player symbol
-  const player = game.players.find(p => p.userId === userId);
-  if (!player) {
-    return { error: 'Player not found' };
-  }
-  
-  // Update board
-  game.board[position] = player.symbol;
-  
-  // Check for win
-  const winResult = checkWin(game.board);
-  if (winResult.winner) {
-    game.status = 'finished';
-    game.winner = player.userId;
-    game.winningLine = winResult.line;
-  } 
-  // Check for draw
-  else if (!game.board.includes(null)) {
-    game.status = 'finished';
-    game.winner = 'draw';
-  } 
-  // Switch turns
-  else {
-    // Find the other player
-    const nextPlayer = game.players.find(p => p.userId !== userId);
-    game.currentTurn = nextPlayer.userId;
-  }
-  
-  return { success: true };
-}
-
-/**
- * Check if there's a winner
- * @param {Array} board - Game board
- * @returns {Object} Result with winner and winning line
- */
-function checkWin(board) {
-  const lines = [
-    [0, 1, 2], [3, 4, 5], [6, 7, 8], // Rows
-    [0, 3, 6], [1, 4, 7], [2, 5, 8], // Columns
-    [0, 4, 8], [2, 4, 6]             // Diagonals
-  ];
-  
-  for (const line of lines) {
-    const [a, b, c] = line;
-    if (board[a] && board[a] === board[b] && board[a] === board[c]) {
-      return { winner: board[a], line };
-    }
-  }
-  
-  return { winner: null, line: null };
-}
-
-/**
  * Handle a player leaving a room
- * @param {Server} io - Socket.IO server instance
  * @param {Socket} socket - Socket instance
  * @param {string} roomId - Room ID
  */
-function leaveRoom(io, socket, roomId) {
+function leaveRoom(socket, roomId) {
   const room = rooms.get(roomId);
   if (!room) return;
-  
+
   // Remove player from room
-  room.players = room.players.filter(player => player.socketId !== socket.id);
-  
-  // Notify others in the room
-  socket.to(roomId).emit('playerLeft', {
-    userId: socket.userId,
-    username: socket.username
-  });
-  
-  // Leave the socket room
+  const playerIndex = room.players.findIndex(p => p.userId === socket.userId);
+  if (playerIndex !== -1) {
+    room.players.splice(playerIndex, 1);
+  }
+
   socket.leave(roomId);
-  
-  // Handle empty room
+
+  // If room is empty, delete it
   if (room.players.length === 0) {
     rooms.delete(roomId);
-    activeGames.delete(roomId);
+    gameHandlers.cleanupGame(roomId);
   } 
-  // Handle game interruption
+  // If game was in progress, handle interruption
   else if (room.status === 'playing') {
-    const game = activeGames.get(roomId);
+    const game = gameHandlers.getActiveGame(roomId);
     if (game) {
-      game.status = 'interrupted';
-      io.to(roomId).emit('gameInterrupted', {
-        message: `${socket.username} left the game`
-      });
+      // Mark game as interrupted
+      gameHandlers.processGameMove(socket, roomId, { type: 'interrupt' }, socket.userId, rooms);
       
-      // Update room status
-      room.status = 'waiting';
+      socket.to(roomId).emit('gameInterrupted', { 
+        userId: socket.userId, 
+        username: socket.username 
+      });
     }
+    room.status = 'waiting';
   }
-  
-  // Update rooms list for everyone
-  io.emit('roomsList', Array.from(rooms.values()));
+
+  // Update room list
+  socket.to(roomId).emit('roomsList', Array.from(rooms.values()));
 }
 
 module.exports = setupSocketHandlers;
